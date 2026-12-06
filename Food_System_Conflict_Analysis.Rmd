@@ -1,0 +1,233 @@
+---
+title: "Global Analysis of Conflict-Related Food System Disruptions (2024–2026)"
+date: "2026-11-29"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    theme: flatly
+    code_folding: hide
+---
+
+# Introduction
+
+According to the 2024 Global Report on Food Crises, conflict and insecurity were the primary drivers of acute food insecurity in 20 countries and territories in 2023, where 135 million people experienced high levels of acute food insecurity. UN Security Council Resolution 2417 (2018) recognizes the relationship between armed conflict and food insecurity. Conflict can disrupt agricultural production, food distribution, humanitarian assistance and household access to food.
+
+This project examines reported conflict-related incidents affecting food systems, focusing on geographic distribution, temporal trends, impact categories and reported perpetrator categories. It also compares contrasting trends in the Occupied Palestinian Territory (OPT) and Cameroon.
+
+# Data source and methodology
+
+The Food Insecurity and Violent Conflict (FIVC) dataset is provided by Insecurity Insight. It uses Open Source Intelligence (OSINT) and the Monitoring and Evaluation of Food Insecurity in Conflicts (MEFIC) framework. The analysis is descriptive and exploratory; it does not directly measure hunger or establish causation.
+
+```{r setup, include=FALSE}
+# Install once in the console if necessary:
+# install.packages(c("openxlsx", "dplyr", "tidyr", "ggplot2", "lubridate", "stringr", "scales", "knitr", "rmarkdown", "sf", "rnaturalearth", "rnaturalearthdata"))
+library(openxlsx)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(lubridate)
+library(stringr)
+library(scales)
+knitr::opts_chunk$set(
+	fig.align = "center",
+	fig.height = 7,
+	fig.width = 12,
+	message = FALSE
+)
+theme_set(theme_minimal(base_size = 12) + theme(panel.grid.minor = element_blank(), plot.title = element_text(face = "bold")))
+```
+
+
+```{r}
+library(openxlsx)
+
+setwd("/Users/thyphan/Desktop")
+
+CIA <- read.xlsx("data.xlsx")
+
+head(CIA)
+```
+
+
+## Date conversion
+
+Excel serial dates are converted to standard date values.
+
+```{r}
+CIA <- CIA %>% mutate(across(c(Date, Date.Event.Entered, Date.Event.Modified), ~ as.Date(.x, origin = "1899-12-30")))
+range(CIA$Date, na.rm = TRUE)
+```
+
+## Missing values and cleaning
+
+```{r}
+missing_summary <- data.frame(Variable = names(CIA), Missing = colSums(is.na(CIA)), Missing_Percent = round(colMeans(is.na(CIA))*100, 2))
+knitr::kable(missing_summary[order(-missing_summary$Missing_Percent), ], row.names = FALSE)
+```
+
+In the supplied dataset preview, event descriptions and geographic coordinates were entirely missing. These fields are excluded, while missing administrative regions are labeled Unknown. The original dataset is retained.
+
+```{r}
+CIA_clean <- CIA %>% select(-Event.Description, -Latitude, -Longitude) %>% mutate(Admin.1 = if_else(is.na(Admin.1) | trimws(Admin.1) == "", "Unknown", Admin.1))
+head(CIA_clean)
+```
+
+## Duplicate assessment
+
+```{r}
+quality <- data.frame(Records = nrow(CIA_clean), Duplicate_Rows = sum(duplicated(CIA_clean)), Duplicate_IDs = sum(duplicated(CIA_clean$Sind.Event.ID)), Missing_IDs = sum(is.na(CIA_clean$Sind.Event.ID) | trimws(CIA_clean$Sind.Event.ID) == ""), Unique_IDs = n_distinct(CIA_clean$Sind.Event.ID, na.rm = TRUE))
+knitr::kable(quality)
+stopifnot(quality$Duplicate_IDs == 0, quality$Missing_IDs == 0)
+```
+
+The analysis assumes one record per valid incident identifier. The check stops execution if this assumption fails.
+
+## Individual impact categories
+
+Combined impact labels are separated at commas and duplicate incident-impact pairs are removed. The resulting data measure impact assignments, not necessarily unique incidents.
+
+```{r}
+CIA_impact <- CIA_clean %>% separate_rows(Food.System.Impact, sep = ",") %>% mutate(Food.System.Impact = str_trim(Food.System.Impact), Food.System.Impact = recode(Food.System.Impact, "People Carrying Out Food Activity" = "Food Activity")) %>% filter(!is.na(Food.System.Impact), Food.System.Impact != "") %>% distinct(Sind.Event.ID, Food.System.Impact, .keep_all = TRUE)
+top_countries <- CIA_clean %>% count(Country, sort = TRUE) %>% slice_head(n = 10) %>% pull(Country)
+```
+
+# Geographic analysis
+
+```{r}
+country_counts <- CIA_clean %>% count(Country, sort = TRUE) %>% mutate(Share = n / sum(n))
+country_counts %>% slice_head(n = 10) %>% ggplot(aes(reorder(Country,n), n)) + geom_col(fill = "steelblue") + geom_text(aes(label = comma(n)), hjust = -0.1) + coord_flip() + scale_y_continuous(labels = comma, expand = expansion(mult = c(0,.15))) + labs(title = "Top 10 Countries and Territories by Reported Incidents", x = NULL, y = "Number of incidents")
+```
+
+In the original analysis, OPT recorded 2,562 incidents, followed by Cameroon (1,343) and Ukraine (1,075). Together they represented approximately 51.2% of the 9,732 records. This reflects geographic concentration in reported data, not necessarily the relative severity of hunger.
+
+## Country-level map (optional)
+
+```{r, fig.height=7}
+if (all(vapply(c("sf", "rnaturalearth", "rnaturalearthdata"), requireNamespace, logical(1), quietly = TRUE))) {
+  world <- rnaturalearth::ne_countries(scale = "medium", returnclass = "sf")
+  iso_counts <- CIA_clean %>% count(Country.ISO, name = "Incidents")
+  # Inspect unmatched codes before interpreting the map.
+  print(anti_join(iso_counts, sf::st_drop_geometry(world), by = c("Country.ISO" = "iso_a3")))
+  world_data <- left_join(world, iso_counts, by = c("iso_a3" = "Country.ISO"))
+  print(ggplot(world_data) + geom_sf(aes(fill = Incidents), color = "white", linewidth = .1) + scale_fill_viridis_c(trans = "sqrt", na.value = "grey90", labels = comma) + labs(title = "Global Distribution of Reported Incidents", fill = "Incidents", caption = "Grey indicates no matched records; boundaries follow Natural Earth.") + theme_void())
+} else {
+  cat("Optional map skipped: install sf, rnaturalearth and rnaturalearthdata.")
+}
+```
+
+# Food-system impact analysis
+
+## Original impact combinations
+
+```{r, fig.height=8}
+CIA_clean %>% count(Food.System.Impact, sort = TRUE) %>% mutate(Percentage = n/sum(n)) %>% ggplot(aes(reorder(Food.System.Impact,n),n)) + geom_col(fill = "darkorange") + geom_text(aes(label = percent(Percentage, accuracy = .1)), hjust = -.1) + coord_flip() + scale_x_discrete(labels = function(x) str_wrap(x, 45)) + scale_y_continuous(labels = comma, expand = expansion(mult = c(0,.2))) + labs(title = "Distribution of Food System Impacts", x = NULL, y = "Number of incidents")
+```
+
+Food Supply (37.7%), People Carrying Out Food Activity (20.5%) and Food Production (19.4%) accounted for 77.6% of records as standalone categories in the original analysis.
+
+## Individual impact prevalence
+
+```{r}
+CIA_impact %>% count(Food.System.Impact) %>% mutate(Share = n/n_distinct(CIA_clean$Sind.Event.ID)) %>% ggplot(aes(reorder(Food.System.Impact,Share),Share)) + geom_col(fill = "darkorange") + geom_text(aes(label = percent(Share, accuracy = .1)), hjust = -.1) + coord_flip() + scale_y_continuous(labels = percent, expand = expansion(mult = c(0,.2))) + labs(title = "Prevalence of Individual Food System Impacts", x = NULL, y = "Share of unique incidents", caption = "Percentages may sum to more than 100%.")
+```
+
+This chart includes incidents with multiple impacts, unlike the original combination-based distribution.
+
+# Reported perpetrator analysis
+
+```{r}
+CIA_clean %>% count(Reported.Perpetrator, sort = TRUE) %>% mutate(Share = n/sum(n)) %>% slice_head(n = 10) %>% ggplot(aes(reorder(Reported.Perpetrator,n),n)) + geom_col(fill = "darkcyan") + geom_text(aes(label = paste0(comma(n), " (", percent(Share, accuracy = .1), ")")), hjust = -.1, size = 3.5) + coord_flip() + scale_y_continuous(labels = comma, expand = expansion(mult = c(0,.3))) + labs(title = "Reported Perpetrator Categories", x = NULL, y = "Number of incidents")
+```
+
+Non-State Actors (NSA), government military forces and foreign military forces were prominent reported categories. Attribution is based on reported information, not independent verification.
+
+# Temporal analysis
+
+## Global monthly trends
+
+```{r}
+monthly <- CIA_clean %>% filter(!is.na(Date)) %>% mutate(Month = floor_date(Date,"month")) %>% count(Month) %>% complete(Month = seq(min(Month),max(Month),by="month"), fill=list(n=0)) %>% arrange(Month)
+ggplot(monthly,aes(Month,n)) + geom_area(fill="steelblue",alpha=.2) + geom_line(color="steelblue",linewidth=1) + geom_point(color="steelblue") + scale_x_date(date_breaks="3 months",date_labels="%b %Y") + labs(title="Global Monthly Trends",x=NULL,y="Reported incidents") + theme(axis.text.x=element_text(angle=45,hjust=1))
+```
+
+Months without records are displayed as zero recorded incidents, not confirmed absence of incidents. Recent months may be incomplete.
+
+## Year-over-year comparison
+
+```{r}
+year_comparison <- CIA_clean %>% mutate(Year=year(Date)) %>% filter(Year %in% c(2024,2025),Country %in% top_countries) %>% count(Country,Year) %>% complete(Country,Year=c(2024,2025),fill=list(n=0)) %>% pivot_wider(names_from=Year,values_from=n,names_prefix="Y",values_fill=0) %>% mutate(Absolute_Change=Y2025-Y2024, Percentage_Change=if_else(Y2024>0,100*Absolute_Change/Y2024,NA_real_))
+ggplot(year_comparison,aes(y=reorder(Country,Y2025))) + geom_segment(aes(x=Y2024,xend=Y2025,yend=Country),color="grey70",linewidth=1.5) + geom_point(aes(x=Y2024,color="2024"),size=4) + geom_point(aes(x=Y2025,color="2025"),size=4) + scale_color_manual(values=c("2024"="steelblue","2025"="darkorange")) + labs(title="Year-over-Year Comparison of Reported Incidents",x="Number of incidents",y=NULL,color="Year") + theme(legend.position="bottom")
+knitr::kable(arrange(year_comparison,desc(Absolute_Change)),digits=1)
+```
+
+The original comparison showed contrasting trends in OPT and Cameroon. The analysis restricts annual comparisons to 2024 and 2025 because 2026 may be incomplete; comparable coverage must still be verified.
+
+## Percentage change
+
+```{r}
+year_comparison %>% filter(!is.na(Percentage_Change)) %>% mutate(Direction=if_else(Percentage_Change>=0,"Increase","Decrease")) %>% ggplot(aes(reorder(Country,Percentage_Change),Percentage_Change,fill=Direction)) + geom_col() + geom_hline(yintercept=0) + geom_text(aes(label=paste0(round(Percentage_Change,1),"%"),hjust=if_else(Percentage_Change>=0,-.1,1.1)),size=3.5) + coord_flip() + scale_fill_manual(values=c(Increase="firebrick",Decrease="steelblue")) + scale_y_continuous(expand=expansion(mult=c(.2,.2))) + labs(title="Year-over-Year Percentage Change",subtitle="2025 compared with 2024",x=NULL,y="Percentage change (%)",fill=NULL)
+```
+
+# Multivariate analysis
+
+```{r}
+impact_matrix <- CIA_impact %>% count(Reported.Perpetrator,Food.System.Impact) %>% complete(Reported.Perpetrator,Food.System.Impact,fill=list(n=0)) %>% group_by(Reported.Perpetrator) %>% mutate(Total=sum(n),Share=n/Total,Perpetrator=paste0(Reported.Perpetrator," (N = ",comma(Total),")")) %>% ungroup()
+```
+
+## Absolute-count heatmap
+
+```{r, fig.height=8}
+ggplot(impact_matrix,aes(Food.System.Impact,Reported.Perpetrator,fill=n)) + geom_tile(color="white") + geom_text(aes(label=comma(n),color=n>1000),size=3.5) + scale_color_manual(values=c("FALSE"="black","TRUE"="white"),guide="none") + scale_fill_gradient(low="#F7FCFD",high="#005824",labels=comma) + scale_x_discrete(labels=function(x) str_wrap(x,10)) + labs(title="Food System Impacts by Reported Perpetrator",x=NULL,y=NULL,fill="Assignments",caption="An incident may affect multiple food-system components.") + theme(panel.grid=element_blank())
+```
+
+Absolute counts describe the magnitude of reported impact assignments. They are affected by differences in the overall number of observations across categories.
+
+## Relative distribution heatmap
+
+```{r}
+impact_matrix %>% filter(Total>=100) %>% ggplot(aes(Food.System.Impact,reorder(Perpetrator,Total),fill=Share)) + geom_tile(color="white") + geom_text(aes(label=percent(Share,accuracy=.1),color=Share>.5),size=3.5) + scale_color_manual(values=c("FALSE"="black","TRUE"="white"),guide="none") + scale_fill_gradient(low="#F7FBFF",high="#08519C",labels=percent,limits=c(0,1)) + scale_x_discrete(labels=function(x) str_wrap(x,10)) + labs(title="Relative Distribution of Food System Impacts",subtitle="Categories with at least 100 impact assignments",x=NULL,y=NULL,fill="Share",caption="N represents total impact assignments, not unique incidents.") + theme(panel.grid=element_blank())
+```
+
+The original normalized heatmap showed that food supply represented 51.5% of NSA impact assignments, while food production represented 42.2% of foreign military impact assignments and 43.4% of civilian impact assignments. Government military assignments were distributed across food supply (32.6%), food production (29.9%) and aid systems (20.1%).
+
+A minimum threshold of 100 impact assignments is applied to reduce potentially misleading interpretations of small groups. Patient or Family (100%), Criminal (88.9%) and Protestors (71.4%) had high shares in Aid Systems, but their denominators were only 7, 9 and 7 assignments, respectively. In the original results the threshold reduced 14 categories to 8. Excluded categories remain in the dataset and absolute-count heatmap. This threshold is exploratory, not a formal statistical requirement.
+
+# Comparative case study: OPT and Cameroon
+
+## Monthly trends
+
+```{r}
+case_data <- CIA_clean %>% filter(Country %in% c("OPT","Cameroon"),year(Date) %in% c(2024,2025))
+case_data %>% mutate(Month=floor_date(Date,"month")) %>% count(Country,Month) %>% complete(Country,Month=seq(as.Date("2024-01-01"),as.Date("2025-12-01"),by="month"),fill=list(n=0)) %>% ggplot(aes(Month,n,color=Country)) + geom_line(linewidth=1.2) + geom_point(size=2) + scale_color_manual(values=c(OPT="firebrick",Cameroon="steelblue")) + scale_x_date(date_breaks="2 months",date_labels="%b %Y") + labs(title="Monthly Incident Trends: OPT vs. Cameroon",x=NULL,y="Reported incidents",color=NULL) + theme(axis.text.x=element_text(angle=45,hjust=1),legend.position="bottom")
+```
+
+The previously generated chart showed a peak in Cameroon in May 2024 and a sustained increase in OPT during April–August 2025, followed by a decline toward year-end. These patterns motivate further examination of impact composition.
+
+## Impact changes by year
+
+```{r}
+case_impact <- CIA_impact %>% filter(Country %in% c("OPT","Cameroon"),year(Date) %in% c(2024,2025)) %>% mutate(Year=year(Date))
+case_impact %>% count(Country,Year,Food.System.Impact) %>% ggplot(aes(Food.System.Impact,n,fill=factor(Year))) + geom_col(position="dodge") + coord_flip() + facet_wrap(~Country) + scale_fill_manual(values=c("2024"="steelblue","2025"="darkorange")) + labs(title="Food System Impact Comparison",x=NULL,y="Impact assignments",fill="Year") + theme(legend.position="bottom")
+impact_change <- case_impact %>% count(Country,Food.System.Impact,Year) %>% complete(Country,Food.System.Impact,Year=c(2024,2025),fill=list(n=0)) %>% pivot_wider(names_from=Year,values_from=n,names_prefix="Y") %>% mutate(Change=Y2025-Y2024,Direction=if_else(Change>=0,"Increase","Decrease"))
+ggplot(impact_change,aes(Food.System.Impact,Change,fill=Direction)) + geom_col() + geom_hline(yintercept=0) + coord_flip() + facet_wrap(~Country) + scale_fill_manual(values=c(Increase="firebrick",Decrease="steelblue")) + labs(title="Changes in Food System Impact Assignments",subtitle="2025 minus 2024",x=NULL,y="Change in assignments",fill=NULL)
+knitr::kable(arrange(impact_change,Country,desc(abs(Change))))
+```
+
+The category-level changes identify components associated with the observed trends. Because categories overlap, these changes cannot be summed to obtain the net change in unique incidents. Interpret the generated results before making specific claims.
+
+# Research limitations
+
+OSINT reporting may introduce selection and geographic coverage biases. Missing descriptions and coordinates limit qualitative and precise spatial analysis. Multiple impacts per incident mean that impact assignments can exceed unique incident counts. Recent records may be incomplete or subject to reporting delays. The dataset does not directly measure food insecurity severity, and the analysis does not establish causal relationships or perpetrator intent. The supplied historical interpretations should be rechecked if the workbook version changes.
+
+# Conclusion
+
+The analysis demonstrates geographic concentration, contrasting temporal patterns and differences in food-system impact composition across reported categories. Combining absolute counts with normalized distributions provides a more informative view than either measure alone. These findings can support exploratory humanitarian research and help formulate questions for further investigation using food insecurity outcomes and contextual evidence.
+
+# References
+
+- [Global Report on Food Crises 2024](https://www.fsinplatform.org/sites/default/files/resources/files/GRFC2024-full.pdf)
+- [United Nations Security Council Resolution 2417 (2018)](https://press.un.org/en/2018/sc13354.doc.htm)
+- [Insecurity Insight: Food Insecurity and Violent Conflict Dataset](https://data.humdata.org/dataset/conflict-hunger-and-aid-security)
+- [MEFIC methodology](https://www.insecurityinsight.org/wp-content/uploads/2023/04/Data-and-information-on-conflict-affecting-food-insecurity-methodology.pdf)
